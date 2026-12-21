@@ -1,0 +1,36 @@
+# ── Build output ──────────────────────────────────────────────
+**/bin/
+**/obj/
+
+# ── .NET user secrets (never commit) ─────────────────────────
+**/secrets.json
+**/.user-secrets/
+
+# ── EF Core design-time snapshot (keep migrations, skip this) ─
+# AppDbContextModelSnapshot is intentionally NOT ignored
+
+# ── IDE and OS ────────────────────────────────────────────────
+.vs/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
+
+# ── Environment / secrets ─────────────────────────────────────
+.env
+.env.*
+*.pfx
+*.key
+
+# ── Logs ──────────────────────────────────────────────────────
+logs/
+*.log
+
+# ── NuGet ─────────────────────────────────────────────────────
+*.nupkg
+.nuget/
+
+# ── Node (frontend) ───────────────────────────────────────────
+node_modules/
+dist/
+.next/
