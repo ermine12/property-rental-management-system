@@ -92,4 +92,27 @@ public class RentalUnitService(AppDbContext db, IPropertyService properties, ICu
             throw new ConflictException("This unit is referenced by another record.");
         }
     }
+
+    private IQueryable<RentalUnit> Vacancies => db.RentalUnits.AsNoTracking()
+        .Where(u => u.Status == "Vacant" && u.Property.IsActive);
+
+    private static IQueryable<VacantUnitDto> Project(IQueryable<RentalUnit> units) => units.Select(u => new VacantUnitDto(u.UnitId, u.Property.PropertyName, u.Property.City,
+            u.Property.SubCity, u.Property.Address, u.UnitTypeId, u.UnitType.TypeName, u.Bedrooms, u.MonthlyRent));
+
+    public async Task<VacantUnitDto> VacancyAsync(int id, CancellationToken ct) =>
+        await Project(Vacancies.Where(u => u.UnitId == id)).SingleOrDefaultAsync(ct) ?? throw new NotFoundException("Vacant unit", id);
+
+    public Task<PagedResult<VacantUnitDto>> SearchAsync(VacancyQuery filter, CancellationToken ct)
+    {
+        var query = Vacancies;
+        if (!string.IsNullOrWhiteSpace(filter.Location))
+        {
+            var location = filter.Location.Trim();
+            query = query.Where(u => u.Property.City.Contains(location) || u.Property.SubCity.Contains(location));
+        }
+        if (filter.UnitTypeId.HasValue) query = query.Where(u => u.UnitTypeId == filter.UnitTypeId);
+        if (filter.MinRent.HasValue) query = query.Where(u => u.MonthlyRent >= filter.MinRent);
+        if (filter.MaxRent.HasValue) query = query.Where(u => u.MonthlyRent <= filter.MaxRent);
+        return Project(query.OrderBy(u => u.UnitId)).ToPagedResultAsync(filter.Page, filter.PageSize, ct);
+    }
 }

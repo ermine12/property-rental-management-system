@@ -11,4 +11,6 @@ public interface IRentalUnitService
     Task<RentalUnitDto> UpdateAsync(int id, RentalUnitRequestDto request, CancellationToken ct);
     Task SetStatusAsync(int id, string status, CancellationToken ct);
     Task DeleteAsync(int id, CancellationToken ct);
+    Task<VacantUnitDto> VacancyAsync(int id, CancellationToken ct);
+    Task<PagedResult<VacantUnitDto>> SearchAsync(VacancyQuery filter, CancellationToken ct);
 }
