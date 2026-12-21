@@ -25,4 +25,22 @@ public class RentalUnitsController(IRentalUnitService service) : ControllerBase
         var unit = await service.CreateAsync(propertyId, request, ct);
         return CreatedAtAction(nameof(Get), new { id = unit.UnitId }, unit);
     }
+
+    [HttpPut("{id:int}")]
+    public Task<RentalUnitDto> Update(int id, RentalUnitRequestDto request, CancellationToken ct) =>
+        service.UpdateAsync(id, request, ct);
+
+    [HttpPatch("{id:int}/status")]
+    public async Task<IActionResult> SetStatus(int id, UnitStatusDto request, CancellationToken ct)
+    {
+        await service.SetStatusAsync(id, request.Status, ct);
+        return NoContent();
+    }
+
+    [HttpDelete("{id:int}")]
+    public async Task<IActionResult> Delete(int id, CancellationToken ct)
+    {
+        await service.DeleteAsync(id, ct);
+        return NoContent();
+    }
 }

@@ -39,6 +39,13 @@ public class RentalUnitService(AppDbContext db, IPropertyService properties, ICu
         return await SaveAsync(unit, request, ct);
     }
 
+    public async Task<RentalUnitDto> UpdateAsync(int id, RentalUnitRequestDto request, CancellationToken ct)
+    {
+        var unit = await OwnedAsync(id, ct);
+        unit.UpdatedAt = DateTime.UtcNow;
+        return await SaveAsync(unit, request, ct);
+    }
+
     private async Task<RentalUnitDto> SaveAsync(RentalUnit unit, RentalUnitRequestDto request, CancellationToken ct)
     {
         if (!await db.UnitTypes.AnyAsync(t => t.UnitTypeId == request.UnitTypeId, ct))
@@ -60,5 +67,29 @@ public class RentalUnitService(AppDbContext db, IPropertyService properties, ICu
             throw new ConflictException("The property or unit type is no longer available.");
         }
         return Map(unit);
+    }
+
+    public async Task SetStatusAsync(int id, string status, CancellationToken ct)
+    {
+        await OwnedAsync(id, ct);
+        var count = await db.RentalUnits.Where(u => u.UnitId == id && u.Status != "Occupied")
+            .ExecuteUpdateAsync(s => s.SetProperty(u => u.Status, status)
+                .SetProperty(u => u.UpdatedAt, DateTime.UtcNow), ct);
+        if (count == 0) throw new ConflictException("Cannot change an occupied unit's status.");
+    }
+
+    public async Task DeleteAsync(int id, CancellationToken ct)
+    {
+        await OwnedAsync(id, ct);
+        try
+        {
+            var count = await db.RentalUnits.Where(u => u.UnitId == id && u.Status != "Occupied"
+                && !u.Leases.Any() && !u.RentalApplications.Any()).ExecuteDeleteAsync(ct);
+            if (count == 0) throw new ConflictException("Occupied units and units with history cannot be deleted.");
+        }
+        catch (SqlException e) when (e.Number == 547)
+        {
+            throw new ConflictException("This unit is referenced by another record.");
+        }
     }
 }

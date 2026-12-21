@@ -16,5 +16,7 @@ public record RentalUnitRequestDto(
     }
 }
 
+public record UnitStatusDto([Required, AllowedValues("Vacant", "Under Maintenance")] string Status);
+
 public record RentalUnitDto(int UnitId, int PropertyId, string UnitNumber, int UnitTypeId,
     int Bedrooms, decimal MonthlyRent, string Status);
