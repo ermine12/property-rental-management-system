@@ -103,6 +103,7 @@ builder.Services.AddScoped<IAuthService,     AuthService>();
 builder.Services.AddScoped<IUserService,     UserService>();
 builder.Services.AddScoped<IUnitTypeService, UnitTypeService>();
 builder.Services.AddScoped<IReportService,   ReportService>();
+builder.Services.AddScoped<IPropertyService, PropertyService>();
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // 5. GLOBAL EXCEPTION HANDLING (RFC 7807)
