@@ -38,7 +38,7 @@ def login(actor, email, password):
 
 with urlopen(base + '/swagger/v1/swagger.json') as swagger:
     paths = json.load(swagger)['paths']
-    assert sum(len(v) for v in paths.values()) >= 40
+    assert sum(len(v) for v in paths.values()) >= 44
 
 for name in ('owner1', 'owner2', 'tenant1', 'tenant2', 'admin'):
     login(name, name + '@dwelio.com', name.rstrip('12').title() + '@1234')
@@ -250,6 +250,66 @@ assert call('GET', invoice_filter + '&status=Paid', tenant)['totalOutstanding'] 
 assert call('GET', invoice_filter + '&status=Unpaid', owner)['items'] == []
 overdue_path = f"invoices/{overdue['items'][0]['invoiceId']}"
 
+maintenance = dict(title='  Kitchen tap leaking  ', description='Water drips under the kitchen sink.',
+                   priority='High')
+requests = 'maintenance-requests'
+call('GET', requests, expected=401)
+call('GET', requests, 'admin', expected=403)
+call('POST', requests, owner, maintenance, 403)
+call('POST', requests, tenant, dict(maintenance, title=' '), 400)
+call('POST', requests, tenant, dict(maintenance, priority='Urgent'), 400)
+call('POST', requests, tenant, dict(maintenance, leaseId=0), 400)
+call('POST', requests, tenant, dict(maintenance, leaseId=2147483647), 404)
+call('POST', requests, 'tenant2', dict(maintenance, leaseId=lease['leaseId']), 403)
+
+email = f'maintenance-{tag}@example.com'
+call('POST', 'auth/register', body=dict(fullName='No lease tenant', email=email,
+     password='Rental@1234', phoneNumber='0912345678', role='Tenant'), expected=201)
+login('no-lease', email, 'Rental@1234')
+call('POST', requests, 'no-lease', maintenance, 409)
+
+assert call('GET', 'leases?status=Active', tenant)['totalCount'] > 1
+call('POST', requests, tenant, maintenance, 409)
+single_lease = call('GET', 'leases?status=Active', 'tenant2')['items']
+assert len(single_lease) == 1
+auto = call('POST', requests, 'tenant2', maintenance, 201)
+assert auto['leaseId'] == single_lease[0]['leaseId']
+
+reported = call('POST', requests, tenant, dict(maintenance, leaseId=lease['leaseId']), 201)
+repair_path = f"{requests}/{reported['requestId']}"
+assert reported['title'] == 'Kitchen tap leaking'
+assert reported['leaseId'] == lease['leaseId'] and reported['unitId'] == uid
+assert reported['tenantName'] == lease['tenantName'] and reported['priority'] == 'High'
+assert reported['status'] == 'Open' and reported['resolvedAt'] is None and reported['submittedAt'].endswith('Z')
+assert call('GET', repair_path, owner) == reported
+assert call('GET', repair_path, tenant) == reported
+call('GET', f'{requests}/2147483647', owner, expected=404)
+call('GET', requests + '?status=Unknown', owner, expected=400)
+for outsider in ('owner2', 'tenant2'):
+    call('GET', repair_path, outsider, expected=403)
+    assert all(row['requestId'] != reported['requestId'] for row in call('GET', requests, outsider)['items'])
+assert call('GET', requests + '?status=Open&pageSize=1', owner)['items'][0]['requestId'] == reported['requestId']
+
+status_path = repair_path + '/status'
+call('PATCH', status_path, tenant, dict(status='Resolved'), 403)
+call('PATCH', status_path, 'owner2', dict(status='Resolved'), 403)
+call('PATCH', status_path, owner, dict(status='Finished'), 400)
+call('PATCH', status_path, owner, dict(status='In Progress', ownerNotes='a' * 501), 400)
+progress = call('PATCH', status_path, owner, dict(status='In Progress', ownerNotes='Plumber scheduled'))
+assert progress['status'] == 'In Progress' and progress['resolvedAt'] is None
+assert progress['updatedAt'].endswith('Z')
+assert call('GET', repair_path, tenant)['ownerNotes'] == 'Plumber scheduled'
+assert any(row['requestId'] == reported['requestId']
+           for row in call('GET', requests + '?status=In%20Progress', tenant)['items'])
+
+resolved = call('PATCH', status_path, owner, dict(status='Resolved'))
+assert resolved['status'] == 'Resolved' and resolved['resolvedAt'].endswith('Z')
+assert resolved['ownerNotes'] == 'Plumber scheduled'
+call('PATCH', status_path, owner, dict(status='Open'), 409)
+assert call('GET', repair_path, tenant) == resolved
+edited = call('PATCH', status_path, owner, dict(status='Resolved', ownerNotes=None))
+assert edited['resolvedAt'] == resolved['resolvedAt'] and edited['ownerNotes'] is None
+
 end = dict(actualEndDate=(start + timedelta(days=30)).isoformat())
 call('POST', lease_path + '/end', tenant, end, 403)
 call('POST', lease_path + '/end', 'owner2', end, 403)
@@ -274,3 +334,8 @@ late_payment = call('GET', overdue_path, tenant)
 assert late_payment['status'] == 'Overdue' and late_payment['balance'] == 4900
 assert call('GET', invoice_filter, tenant)['totalOutstanding'] == baseline + 4900
 print('Invoices and payments passed, including simultaneous generation and overpayment checks.')
+
+call('POST', requests, tenant, dict(maintenance, leaseId=lease['leaseId']), 409)
+assert call('GET', repair_path, tenant) == edited
+assert call('GET', repair_path, owner) == edited
+print('Maintenance passed, including lease selection, status, and owner notes.')

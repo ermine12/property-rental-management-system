@@ -108,6 +108,7 @@ builder.Services.AddScoped<IRentalUnitService, RentalUnitService>();
 builder.Services.AddScoped<IRentalApplicationService, RentalApplicationService>();
 builder.Services.AddScoped<ILeaseService, LeaseService>();
 builder.Services.AddScoped<IInvoiceService, InvoiceService>();
+builder.Services.AddScoped<IMaintenanceRequestService, MaintenanceRequestService>();
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // 5. GLOBAL EXCEPTION HANDLING (RFC 7807)
