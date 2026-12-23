@@ -3,6 +3,8 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from os import environ
+from re import compile, escape
+from threading import Lock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
@@ -10,6 +12,61 @@ from uuid import uuid4
 base = environ.get('DWELIO_TEST_BASE', 'http://127.0.0.1:5188')
 tag = uuid4().hex[:10]
 tokens = {}
+exercised = set()
+coverage_lock = Lock()
+
+# Published method and path pairs from the API design, without the /api/v1 prefix.
+expected_operations = {
+    tuple(line.split()) for line in """
+POST /auth/register
+POST /auth/login
+POST /auth/logout
+GET /me
+PUT /me/password
+GET /users
+PATCH /users/{id}/status
+GET /unit-types
+POST /unit-types
+PUT /unit-types/{id}
+DELETE /unit-types/{id}
+GET /properties
+POST /properties
+GET /properties/{id}
+PUT /properties/{id}
+PATCH /properties/{id}/status
+GET /properties/{propertyId}/units
+POST /properties/{propertyId}/units
+GET /units/{id}
+PUT /units/{id}
+PATCH /units/{id}/status
+DELETE /units/{id}
+GET /vacant-units
+GET /vacant-units/{id}
+POST /applications
+GET /applications
+GET /applications/{id}
+POST /applications/{id}/approve
+POST /applications/{id}/reject
+POST /applications/{id}/cancel
+POST /leases
+GET /leases
+GET /leases/{id}
+POST /leases/{id}/end
+POST /invoices/generate
+GET /invoices
+GET /invoices/{id}
+POST /invoices/{invoiceId}/payments
+GET /invoices/{invoiceId}/payments
+POST /maintenance-requests
+GET /maintenance-requests
+GET /maintenance-requests/{id}
+PATCH /maintenance-requests/{id}/status
+GET /reports/occupancy
+GET /reports/rent-collection
+GET /reports/outstanding-balances
+GET /reports/system-summary
+""".strip().splitlines()
+}
 
 
 def call(method, path, actor=None, body=None, expected=200):
@@ -24,6 +81,12 @@ def call(method, path, actor=None, body=None, expected=200):
     except HTTPError as error:
         response = error
     data = response.read()
+    if 200 <= response.status < 300:
+        actual_path = '/' + path.partition('?')[0]
+        operation = next(key for key, pattern in route_patterns.items()
+                         if key[0] == method and pattern.fullmatch(actual_path))
+        with coverage_lock:
+            exercised.add(operation)
     if expected is None:
         return response.status
     assert response.status == expected, (method, path, response.status, data[:500])
@@ -36,9 +99,16 @@ def login(actor, email, password):
     tokens[actor] = call('POST', 'auth/login', body=dict(email=email, password=password))['accessToken']
 
 
-with urlopen(base + '/swagger/v1/swagger.json') as swagger:
+with urlopen(base + '/swagger/v1/swagger.json', timeout=30) as swagger:
     paths = json.load(swagger)['paths']
-    assert sum(len(v) for v in paths.values()) >= 47
+published = {(method.upper(), path.removeprefix('/api/v1')) for path, operations in paths.items()
+             for method in operations if method.upper() in {'GET', 'POST', 'PUT', 'PATCH', 'DELETE'}}
+assert published == expected_operations, (sorted(expected_operations - published), sorted(published - expected_operations))
+
+# OpenAPI templates contain named IDs, while the requests use actual database IDs.
+route_patterns = {operation: compile('/'.join('[0-9]+' if part.startswith('{') else escape(part)
+                                               for part in operation[1].split('/')))
+                  for operation in expected_operations}
 
 for name in ('owner1', 'owner2', 'tenant1', 'tenant2', 'admin'):
     login(name, name + '@dwelio.com', name.rstrip('12').title() + '@1234')
@@ -397,3 +467,68 @@ assert all(row['propertyId'] != prop['propertyId'] for row in other['properties'
 assert other['totals'] == dict(invoiced=0, collected=0, outstanding=0)
 assert call('GET', invoice_filter + '&status=Overdue', tenant)['items'][0]['balance'] == reported_bill['balance']
 print('Owner reports passed, including occupancy, cent-exact totals, overdue days, and ownership.')
+
+# Repeat the handoffs as a fresh owner and tenant with no preexisting rental history.
+for actor, role in [('demo-owner', 'Property Owner'), ('demo-tenant', 'Tenant')]:
+    email = f'{actor}-{tag}@example.com'
+    password = 'Demo-Rental@1234'
+    registered = call('POST', 'auth/register', body=dict(fullName=actor, email=email,
+                      password=password, phoneNumber='0912345678', role=role), expected=201)
+    login(actor, email, password)
+    assert call('GET', 'me', actor)['userId'] == registered['userId']
+
+demo_property = call('POST', 'properties', 'demo-owner',
+                     dict(details, propertyName='Demo rental ' + tag, subCity='Demo ' + tag), 201)
+demo_property_id = demo_property['propertyId']
+demo_unit = call('POST', f'properties/{demo_property_id}/units', 'demo-owner',
+                 dict(unit, unitNumber='D-1', monthlyRent=3000), 201)
+demo_unit_id = demo_unit['unitId']
+vacancy_path = f'vacant-units/{demo_unit_id}'
+assert call('GET', vacancy_path)['unitId'] == demo_unit_id
+
+move_in = datetime.now(timezone(timedelta(hours=3))).date()
+demo_application = call('POST', 'applications', 'demo-tenant',
+                        dict(unitId=demo_unit_id, desiredMoveInDate=move_in.isoformat()), 201)
+demo_application_path = f"applications/{demo_application['applicationId']}"
+assert demo_application['status'] == 'Pending'
+assert call('POST', demo_application_path + '/approve', 'demo-owner')['status'] == 'Approved'
+assert call('GET', vacancy_path)['unitId'] == demo_unit_id
+
+demo_lease = call('POST', 'leases', 'demo-owner',
+                  dict(applicationId=demo_application['applicationId'], startDate=move_in.isoformat(),
+                       endDate=(move_in + timedelta(days=90)).isoformat(), monthlyRent=3000,
+                       securityDeposit=750, rentDueDay=5), 201)
+demo_lease_path = f"leases/{demo_lease['leaseId']}"
+assert call('GET', demo_lease_path, 'demo-tenant') == demo_lease
+assert call('GET', demo_application_path, 'demo-tenant')['status'] == 'Leased'
+call('GET', vacancy_path, expected=404)
+assert call('GET', occupancy_route, 'demo-owner')['items'][0]['occupiedUnits'] == 1
+
+period = dict(year=move_in.year, month=move_in.month)
+assert call('POST', 'invoices/generate', 'demo-owner', period) == dict(created=1, skipped=0)
+demo_invoice = call('GET', 'invoices', 'demo-tenant')['items'][0]
+assert demo_invoice['leaseId'] == demo_lease['leaseId'] and demo_invoice['balance'] == 3000
+demo_invoice_path = f"invoices/{demo_invoice['invoiceId']}"
+call('POST', demo_invoice_path + '/payments', 'demo-owner',
+     dict(paymentDate=move_in.isoformat(), amount=750.25, paymentMethod='Cash'), 201)
+demo_balance = call('GET', demo_invoice_path, 'demo-tenant')
+assert demo_balance['amountPaid'] == 750.25 and demo_balance['balance'] == 2249.75
+demo_collection_route = f'reports/rent-collection?year={move_in.year}&month={move_in.month}'
+assert call('GET', demo_collection_route, 'demo-owner')['totals'] == dict(
+    invoiced=3000, collected=750.25, outstanding=2249.75)
+
+demo_repair = call('POST', 'maintenance-requests', 'demo-tenant', maintenance, 201)
+assert demo_repair['leaseId'] == demo_lease['leaseId']
+demo_repair_path = f"maintenance-requests/{demo_repair['requestId']}"
+call('PATCH', demo_repair_path + '/status', 'demo-owner', dict(status='Resolved', ownerNotes='Tap replaced'))
+assert call('GET', demo_repair_path, 'demo-tenant')['ownerNotes'] == 'Tap replaced'
+
+assert call('POST', demo_lease_path + '/end', 'demo-owner',
+            dict(actualEndDate=(move_in + timedelta(days=30)).isoformat()))['status'] == 'Ended'
+assert call('GET', vacancy_path)['unitId'] == demo_unit_id
+assert call('GET', demo_invoice_path, 'demo-tenant') == demo_balance
+assert call('GET', occupancy_route, 'demo-owner')['items'][0]['occupancyRate'] == 0
+print('New-account rental demo passed from registration through lease end and retained billing history.')
+
+assert exercised == expected_operations, ('Routes without a successful request', sorted(expected_operations - exercised))
+print(f'All {len(expected_operations)} documented API operations matched Swagger and returned a successful HTTP response.')

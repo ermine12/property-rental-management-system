@@ -14,7 +14,7 @@ ASPNETCORE_ENVIRONMENT=Development dotnet run --project Backend --no-launch-prof
 
 On another machine, supply your own development SQL Server connection in `ConnectionStrings__DefaultConnection` and a random signing key of at least 32 bytes in `JwtSettings__SecretKey`. Keep both outside Git.
 
-Open [Swagger](http://127.0.0.1:5188/swagger). Run `python3 tests/rental_api.py` in another terminal to exercise the 31 routes. Each run adds test records and prints the approved application and vacant unit IDs for lease testing. These IDs are local to that database.
+Open [Swagger](http://127.0.0.1:5188/swagger). Run `python3 tests/rental_api.py` in another terminal to exercise all 47 API operations, including a rental from registration through lease end. Each run adds test records to the configured database. Set `DWELIO_TEST_BASE` if the API is listening on a different local address.
 
 ## Client examples
 
