@@ -1,7 +1,7 @@
 """Run against a disposable, development-seeded local SQL Server database."""
 import json
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from os import environ
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -38,7 +38,7 @@ def login(actor, email, password):
 
 with urlopen(base + '/swagger/v1/swagger.json') as swagger:
     paths = json.load(swagger)['paths']
-    assert sum(len(v) for v in paths.values()) >= 44
+    assert sum(len(v) for v in paths.values()) >= 47
 
 for name in ('owner1', 'owner2', 'tenant1', 'tenant2', 'admin'):
     login(name, name + '@dwelio.com', name.rstrip('12').title() + '@1234')
@@ -310,6 +310,15 @@ assert call('GET', repair_path, tenant) == resolved
 edited = call('PATCH', status_path, owner, dict(status='Resolved', ownerNotes=None))
 assert edited['resolvedAt'] == resolved['resolvedAt'] and edited['ownerNotes'] is None
 
+for suffix, rent in [('102', 5600), ('103', 6000)]:
+    added_unit = call('POST', units, owner, dict(unit, unitNumber=suffix, monthlyRent=rent), 201)
+    if suffix == '103':
+        call('PATCH', f"units/{added_unit['unitId']}/status", owner, dict(status='Under Maintenance'), 204)
+occupied = next(row for row in call('GET', 'reports/occupancy', owner)['items']
+                if row['propertyId'] == prop['propertyId'])
+assert occupied['totalUnits'] == 3 and occupied['occupiedUnits'] == 1
+assert occupied['vacantUnits'] == 1 and occupied['occupancyRate'] == 33.33
+
 end = dict(actualEndDate=(start + timedelta(days=30)).isoformat())
 call('POST', lease_path + '/end', tenant, end, 403)
 call('POST', lease_path + '/end', 'owner2', end, 403)
@@ -339,3 +348,52 @@ call('POST', requests, tenant, dict(maintenance, leaseId=lease['leaseId']), 409)
 assert call('GET', repair_path, tenant) == edited
 assert call('GET', repair_path, owner) == edited
 print('Maintenance passed, including lease selection, status, and owner notes.')
+
+occupancy_route = 'reports/occupancy'
+collection_route = 'reports/rent-collection?year=2020&month=2'
+outstanding_route = 'reports/outstanding-balances'
+for route in (occupancy_route, collection_route, outstanding_route):
+    call('GET', route, expected=401)
+    call('GET', route, tenant, expected=403)
+    call('GET', route, 'admin', expected=403)
+call('GET', 'reports/system-summary', owner, expected=403)
+call('GET', 'reports/system-summary', 'admin')
+call('GET', 'reports/rent-collection', owner, expected=400)
+call('GET', 'reports/rent-collection?year=2020&month=13', owner, expected=400)
+
+empty_property = call('POST', 'properties', owner, dict(details, propertyName=tag + ' empty'), 201)
+occupancy = call('GET', occupancy_route, owner)['items']
+empty = next(row for row in occupancy if row['propertyId'] == empty_property['propertyId'])
+assert (empty['totalUnits'], empty['occupiedUnits'], empty['vacantUnits'], empty['occupancyRate']) == (0, 0, 0, 0)
+vacated = next(row for row in occupancy if row['propertyId'] == prop['propertyId'])
+assert (vacated['totalUnits'], vacated['occupiedUnits'], vacated['vacantUnits'], vacated['occupancyRate']) == (3, 0, 2, 0)
+assert len(call('GET', occupancy_route + '?pageSize=1', owner)['items']) == 1
+
+call('POST', overdue_path + '/payments', owner, dict(payment, amount=0.17), 201)
+collection = call('GET', collection_route, owner)
+assert (collection['year'], collection['month']) == (2020, 2)
+expected_amounts = dict(invoiced=5400, collected=500.17, outstanding=4899.83)
+assert collection['totals'] == expected_amounts
+property_collection = next(row for row in collection['properties'] if row['propertyId'] == prop['propertyId'])
+assert all(property_collection[key] == value for key, value in expected_amounts.items())
+empty_collection = next(row for row in collection['properties'] if row['propertyId'] == empty_property['propertyId'])
+assert all(empty_collection[key] == 0 for key in expected_amounts)
+
+paid_month = call('GET', 'reports/rent-collection?year=2090&month=2', owner)
+assert paid_month['totals'] == dict(invoiced=5400, collected=5400, outstanding=0)
+overdue_report = call('GET', outstanding_route, owner)['items']
+reported_bill = next(row for row in overdue_report if row['invoiceId'] == late_payment['invoiceId'])
+assert reported_bill['balance'] == 4899.83 and reported_bill['amountPaid'] == 500.17
+assert reported_bill['unitNumber'] == lease['unitNumber'] and reported_bill['tenantName'] == lease['tenantName']
+assert (reported_bill['billingYear'], reported_bill['billingMonth']) == (2020, 2)
+today_utc = datetime.now(timezone.utc).date()
+assert reported_bill['daysPastDue'] == (today_utc - date(2020, 2, 5)).days
+assert all(row['balance'] > 0 and row['daysPastDue'] > 0 for row in overdue_report)
+assert all(row['invoiceId'] != bill['invoiceId'] for row in overdue_report)
+assert all(row['propertyId'] != prop['propertyId'] for row in call('GET', occupancy_route, 'owner2')['items'])
+assert all(row['propertyId'] != prop['propertyId'] for row in call('GET', outstanding_route, 'owner2')['items'])
+other = call('GET', collection_route, 'owner2')
+assert all(row['propertyId'] != prop['propertyId'] for row in other['properties'])
+assert other['totals'] == dict(invoiced=0, collected=0, outstanding=0)
+assert call('GET', invoice_filter + '&status=Overdue', tenant)['items'][0]['balance'] == reported_bill['balance']
+print('Owner reports passed, including occupancy, cent-exact totals, overdue days, and ownership.')
