@@ -38,7 +38,7 @@ def login(actor, email, password):
 
 with urlopen(base + '/swagger/v1/swagger.json') as swagger:
     paths = json.load(swagger)['paths']
-    assert sum(len(v) for v in paths.values()) >= 35
+    assert sum(len(v) for v in paths.values()) >= 40
 
 for name in ('owner1', 'owner2', 'tenant1', 'tenant2', 'admin'):
     login(name, name + '@dwelio.com', name.rstrip('12').title() + '@1234')
@@ -138,9 +138,9 @@ assert call('POST', app + '/approve', owner)['status'] == 'Approved'
 assert call('GET', path, owner)['status'] == 'Vacant'
 print('Applications passed. Ready for lease creation:', app, path)
 
-start = date.today() + timedelta(days=10)
+start = date(2020, 2, 10)
 lease_terms = dict(applicationId=int(app.split('/')[-1]), startDate=start.isoformat(),
-                   endDate=(start + timedelta(days=90)).isoformat(), monthlyRent=5400,
+                   endDate=date(2090, 3, 20).isoformat(), monthlyRent=5400,
                    securityDeposit=1000, rentDueDay=5)
 competing = call('POST', 'applications', 'tenant2', payload, 201)
 competing_path = f"applications/{competing['applicationId']}"
@@ -187,6 +187,69 @@ assert call('GET', search)['totalCount'] == 0
 call('PATCH', parent + '/status', owner, dict(isActive=False), 409)
 call('PATCH', path + '/status', owner, dict(status='Vacant'), 409)
 
+baseline = call('GET', 'invoices', tenant)['totalOutstanding']
+generation = dict(year=2090, month=2)
+call('POST', 'invoices/generate', tenant, generation, 403)
+call('POST', 'invoices/generate', owner, dict(year=2090, month=13), 400)
+assert call('POST', 'invoices/generate', 'owner2', generation) == dict(created=0, skipped=0)
+assert call('POST', 'invoices/generate', owner, dict(year=2090, month=4)) == dict(created=0, skipped=0)
+with ThreadPoolExecutor(2) as pool:
+    jobs = [pool.submit(call, 'POST', 'invoices/generate', owner, generation) for _ in range(2)]
+    assert sorted((f.result()['created'], f.result()['skipped']) for f in jobs) == [(0, 1), (1, 0)]
+
+assert call('POST', 'invoices/generate', owner, generation) == dict(created=0, skipped=1)
+assert call('POST', 'invoices/generate', owner, dict(year=2020, month=2)) == dict(created=1, skipped=0)
+invoice_filter = f"invoices?leaseId={lease['leaseId']}"
+bill_page = call('GET', invoice_filter + '&year=2090&month=2&status=Unpaid&pageSize=1', tenant)
+assert bill_page['totalCount'] == 1 and bill_page['totalOutstanding'] == baseline + 10800
+bill = bill_page['items'][0]
+assert bill['amountDue'] == 5400 and bill['dueDate'] == '2090-02-05'
+assert bill['amountPaid'] == 0 and bill['balance'] == 5400
+bill_path = f"invoices/{bill['invoiceId']}"
+payment_path = bill_path + '/payments'
+assert call('GET', bill_path, tenant)['payments'] == []
+assert 'totalOutstanding' not in call('GET', invoice_filter, owner)
+call('GET', bill_path, expected=401)
+call('GET', bill_path, 'admin', expected=403)
+call('GET', 'invoices/2147483647', owner, expected=404)
+call('GET', invoice_filter + '&status=Settled', owner, expected=400)
+assert call('GET', invoice_filter, 'tenant2')['items'] == []
+for outsider in ('tenant2', 'owner2'):
+    call('GET', bill_path, outsider, expected=403)
+    call('GET', payment_path, outsider, expected=403)
+
+payment = dict(paymentDate=date.today().isoformat(), amount=1000, paymentMethod='Cash')
+call('POST', payment_path, tenant, payment, 403)
+call('POST', payment_path, 'owner2', payment, 403)
+call('POST', payment_path, owner, dict(payment, amount=0), 400)
+call('POST', payment_path, owner, dict(payment, amount=1.001), 400)
+call('POST', payment_path, owner, dict(payment, paymentMethod='Card'), 400)
+call('POST', payment_path, owner, {key: value for key, value in payment.items() if key != 'paymentDate'}, 400)
+assert call('POST', payment_path, owner, payment, 201)['amount'] == 1000
+partial = call('GET', invoice_filter + '&status=Partially%20Paid', owner)['items']
+assert len(partial) == 1 and partial[0]['amountPaid'] == 1000 and partial[0]['balance'] == 4400
+
+large_payment = dict(payment, amount=3000, paymentMethod='Bank Transfer', referenceNumber='bank-slip')
+with ThreadPoolExecutor(2) as pool:
+    jobs = [pool.submit(call, 'POST', payment_path, owner, large_payment, None) for _ in range(2)]
+    assert sorted(f.result() for f in jobs) == [201, 409]
+payment_conflict = call('POST', payment_path, owner, large_payment, 409)
+assert '1400.00 ETB' in payment_conflict['detail']
+partial = call('GET', bill_path, tenant)
+assert partial['status'] == 'Partially Paid' and partial['amountPaid'] == 4000 and partial['balance'] == 1400
+assert any(p['referenceNumber'] == 'bank-slip' for p in partial['payments'])
+assert call('GET', payment_path + '?pageSize=1', tenant)['totalCount'] == 2
+call('POST', payment_path, owner, dict(payment, amount=1400, paymentMethod='Mobile Money'), 201)
+settled = call('GET', bill_path, tenant)
+assert settled['status'] == 'Paid' and settled['balance'] == 0 and len(settled['payments']) == 3
+call('POST', payment_path, owner, payment, 409)
+overdue = call('GET', invoice_filter + '&status=Overdue', tenant)
+assert overdue['totalCount'] == 1 and overdue['items'][0]['dueDate'] == '2020-02-05'
+assert overdue['totalOutstanding'] == baseline + 5400
+assert call('GET', invoice_filter + '&status=Paid', tenant)['totalOutstanding'] == overdue['totalOutstanding']
+assert call('GET', invoice_filter + '&status=Unpaid', owner)['items'] == []
+overdue_path = f"invoices/{overdue['items'][0]['invoiceId']}"
+
 end = dict(actualEndDate=(start + timedelta(days=30)).isoformat())
 call('POST', lease_path + '/end', tenant, end, 403)
 call('POST', lease_path + '/end', 'owner2', end, 403)
@@ -203,3 +266,11 @@ call('POST', lease_path + '/end', owner, end, 409)
 call('POST', 'leases', owner, lease_terms, 409)
 call('DELETE', path, owner, expected=409)
 print('Leases passed. Created, viewed, and ended:', lease_path)
+
+assert call('POST', 'invoices/generate', owner, dict(year=2090, month=3)) == dict(created=0, skipped=0)
+assert call('GET', bill_path, tenant) == settled
+call('POST', overdue_path + '/payments', owner, dict(payment, amount=500), 201)
+late_payment = call('GET', overdue_path, tenant)
+assert late_payment['status'] == 'Overdue' and late_payment['balance'] == 4900
+assert call('GET', invoice_filter, tenant)['totalOutstanding'] == baseline + 4900
+print('Invoices and payments passed, including simultaneous generation and overpayment checks.')
