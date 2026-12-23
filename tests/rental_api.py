@@ -2,11 +2,12 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
+from os import environ
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
-base = 'http://127.0.0.1:5188'
+base = environ.get('DWELIO_TEST_BASE', 'http://127.0.0.1:5188')
 tag = uuid4().hex[:10]
 tokens = {}
 
@@ -37,7 +38,7 @@ def login(actor, email, password):
 
 with urlopen(base + '/swagger/v1/swagger.json') as swagger:
     paths = json.load(swagger)['paths']
-    assert sum(len(v) for v in paths.values()) >= 31
+    assert sum(len(v) for v in paths.values()) >= 35
 
 for name in ('owner1', 'owner2', 'tenant1', 'tenant2', 'admin'):
     login(name, name + '@dwelio.com', name.rstrip('12').title() + '@1234')
@@ -136,3 +137,69 @@ app = f"applications/{pending['items'][0]['applicationId']}"
 assert call('POST', app + '/approve', owner)['status'] == 'Approved'
 assert call('GET', path, owner)['status'] == 'Vacant'
 print('Applications passed. Ready for lease creation:', app, path)
+
+start = date.today() + timedelta(days=10)
+lease_terms = dict(applicationId=int(app.split('/')[-1]), startDate=start.isoformat(),
+                   endDate=(start + timedelta(days=90)).isoformat(), monthlyRent=5400,
+                   securityDeposit=1000, rentDueDay=5)
+competing = call('POST', 'applications', 'tenant2', payload, 201)
+competing_path = f"applications/{competing['applicationId']}"
+
+call('GET', 'leases', expected=401)
+call('GET', 'leases', 'admin', expected=403)
+call('POST', 'leases', tenant, lease_terms, 403)
+call('POST', 'leases', 'owner2', lease_terms, 403)
+call('POST', 'leases', owner, dict(lease_terms, endDate=start.isoformat()), 400)
+call('POST', 'leases', owner, dict(lease_terms, rentDueDay=29), 400)
+call('POST', 'leases', owner, {key: value for key, value in lease_terms.items() if key != 'startDate'}, 400)
+call('POST', 'leases', owner, dict(lease_terms, applicationId=competing['applicationId']), 409)
+
+call('PATCH', path + '/status', owner, dict(status='Under Maintenance'), 204)
+call('POST', 'leases', owner, lease_terms, 409)
+assert call('GET', app, tenant)['status'] == 'Approved'
+call('PATCH', path + '/status', owner, dict(status='Vacant'), 204)
+call('PATCH', parent + '/status', owner, dict(isActive=False), 204)
+call('POST', 'leases', owner, lease_terms, 409)
+call('PATCH', parent + '/status', owner, dict(isActive=True), 204)
+
+with ThreadPoolExecutor(2) as pool:
+    creations = [pool.submit(call, 'POST', 'leases', owner, lease_terms, None) for _ in range(2)]
+    assert sorted(f.result() for f in creations) == [201, 409]
+
+active_leases = call('GET', 'leases?status=Active', owner)['items']
+created = [lease for lease in active_leases if lease['applicationId'] == lease_terms['applicationId']]
+assert len(created) == 1
+lease = created[0]
+lease_path = f"leases/{lease['leaseId']}"
+assert lease['unitId'] == uid and lease['tenantId'] == call('GET', app, tenant)['tenantId']
+assert lease['monthlyRent'] == 5400 and lease['status'] == 'Active'
+assert lease['actualEndDate'] is None and lease['ownerName'] and lease['ownerPhoneNumber']
+assert call('GET', lease_path, tenant) == lease
+assert any(row['leaseId'] == lease['leaseId'] for row in call('GET', 'leases?status=Active', tenant)['items'])
+for outsider in ('tenant2', 'owner2'):
+    call('GET', lease_path, outsider, expected=403)
+    assert all(row['leaseId'] != lease['leaseId'] for row in call('GET', 'leases', outsider)['items'])
+assert call('GET', path, owner)['status'] == 'Occupied'
+assert call('GET', app, tenant)['status'] == 'Leased'
+rejected = call('GET', competing_path, 'tenant2')
+assert rejected['status'] == 'Rejected' and rejected['rejectionReason']
+assert call('GET', search)['totalCount'] == 0
+call('PATCH', parent + '/status', owner, dict(isActive=False), 409)
+call('PATCH', path + '/status', owner, dict(status='Vacant'), 409)
+
+end = dict(actualEndDate=(start + timedelta(days=30)).isoformat())
+call('POST', lease_path + '/end', tenant, end, 403)
+call('POST', lease_path + '/end', 'owner2', end, 403)
+call('POST', lease_path + '/end', owner, {}, 400)
+call('POST', lease_path + '/end', owner, dict(actualEndDate=(start - timedelta(days=1)).isoformat()), 409)
+ended = call('POST', lease_path + '/end', owner, end)
+assert ended['status'] == 'Ended' and ended['actualEndDate'] == end['actualEndDate']
+assert ended['endDate'] == lease_terms['endDate']
+assert call('GET', lease_path, tenant) == ended
+assert any(row['leaseId'] == lease['leaseId'] for row in call('GET', 'leases?status=Ended', tenant)['items'])
+assert call('GET', path, owner)['status'] == 'Vacant'
+assert call('GET', search)['totalCount'] == 1
+call('POST', lease_path + '/end', owner, end, 409)
+call('POST', 'leases', owner, lease_terms, 409)
+call('DELETE', path, owner, expected=409)
+print('Leases passed. Created, viewed, and ended:', lease_path)
